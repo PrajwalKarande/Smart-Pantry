@@ -6,6 +6,8 @@ const { Op } = require('sequelize');
 //  MEAL SUGGESTIONS
 // ═══════════════════════════════════════════
 
+const VALID_MEAL_CATEGORIES = new Set(['BREAKFAST', 'LUNCH', 'DINNER', 'SNACK', 'ALL']);
+
 async function generateSuggestions(filters = {}) {
   console.log('🍽️ Generating meal suggestions with filters:', filters);
 
@@ -54,44 +56,31 @@ async function generateSuggestions(filters = {}) {
     )
     .join('\n');
 
-  // 5. Build meal category filter
+  // 5. Validate mealCategory against allowlist before interpolation
+  const safeCategory =
+    filters.mealCategory && VALID_MEAL_CATEGORIES.has(filters.mealCategory)
+      ? filters.mealCategory
+      : 'ALL';
+
   const categoryClause =
-    filters.mealCategory && filters.mealCategory !== 'ALL'
-      ? `Only suggest meals in the category: ${filters.mealCategory}`
+    safeCategory !== 'ALL'
+      ? `Only suggest meals in the category: ${safeCategory}`
       : 'Include a mix of BREAKFAST, LUNCH, DINNER, and SNACK categories.';
 
-  // 6. Build AI prompt
-  const prompt = `
-You are a professional chef and meal planning assistant.
+  // 6. Build AI prompt — instructions in system, data in user
+  const systemPrompt = `You are a professional chef and meal planning assistant. \
+Suggest 6 to 8 meals using primarily the pantry ingredients provided. \
+Prioritize ingredients expiring soonest to minimize food waste. \
+For each meal return a JSON object with: id, name, description, mealCategory \
+(BREAKFAST/LUNCH/DINNER/SNACK), dietaryType (VEG/NON_VEG/VEGAN), cookingTime (integer minutes), \
+servings (integer), difficulty (Easy/Medium/Hard), matchScore (0-100 integer), \
+availableIngredients (string array), missingIngredients (string array — keep minimal). \
+Prioritize high matchScore meals. Keep missingIngredients to common staples or empty. \
+Return ONLY a valid JSON array. No extra text.`;
 
-Given these available pantry ingredients:
-${ingredientList}
+  const userContent = `Available pantry ingredients:\n${ingredientList}\n\n${categoryClause}`;
 
-${categoryClause}
-
-Suggest 6 to 8 meals that can be made using PRIMARILY these ingredients.
-Prioritize ingredients that are expiring soonest to minimize food waste.
-
-For each meal, return a JSON object with these fields:
-- id (string): unique identifier like "meal_1", "meal_2", etc.
-- name (string): dish name
-- description (string): 1-2 sentence description
-- mealCategory (string): one of BREAKFAST, LUNCH, DINNER, SNACK
-- dietaryType (string): one of VEG, NON_VEG, VEGAN
-- cookingTime (integer): estimated time in minutes (prefer 15-minute meals)
-- servings (integer): number of servings
-- difficulty (string): Easy, Medium, or Hard
-- matchScore (integer): 0-100, percentage of required ingredients available in pantry
-- availableIngredients (array of strings): ingredients from the pantry that are used
-- missingIngredients (array of strings): additional ingredients needed but NOT in pantry (keep minimal)
-
-IMPORTANT:
-- Prioritize meals where most/all ingredients are already available (high matchScore)
-- Keep missingIngredients to common staples (salt, pepper, oil) or empty
-- Return ONLY a valid JSON array. No extra text.
-`;
-
-  return await aiService.askAIForJson(prompt);
+  return await aiService.askAIForJson(systemPrompt, userContent);
 }
 
 // ═══════════════════════════════════════════
@@ -108,66 +97,43 @@ async function generateActionPlan(request) {
     .map((item) => `- ${item.name}: ${item.quantity} ${item.unit}`)
     .join('\n');
 
-  // 2. Build the prompt
+  // 2. Build the meal clause — sanitize mealName before interpolation
   let mealClause;
 
   if (request.quickMode) {
-    // AI picks the best meal based on expiring items
     const expiringInfo = pantryItems
       .filter((item) => item.estimated_expiry)
       .sort((a, b) => new Date(a.estimated_expiry) - new Date(b.estimated_expiry))
       .map((item) => `- ${item.name} (expires: ${item.estimated_expiry})`)
       .join('\n');
 
-    mealClause = `
-Choose the BEST meal that uses the ingredients expiring soonest:
-${expiringInfo || 'No expiry dates available. Choose any good combination.'}
-`;
+    mealClause = `Choose the BEST meal that uses the ingredients expiring soonest:\n${expiringInfo || 'No expiry dates available. Choose any good combination.'}`;
   } else if (request.mealName && request.mealName.trim()) {
-    mealClause = `Create a recipe for: ${request.mealName}`;
+    // Strip everything except word chars, spaces, hyphens, and commas; cap at 100 chars
+    const safeMealName = request.mealName
+      .replace(/[^\w\s\-,]/g, '')
+      .slice(0, 100)
+      .trim();
+    mealClause = `Create a recipe for: ${safeMealName}`;
   } else {
     mealClause = 'Choose the best quick meal possible with the available ingredients.';
   }
 
-  const prompt = `
-You are a professional chef. Create a detailed 15-MINUTE cooking action plan.
+  // 3. Build AI prompt — instructions in system, data in user
+  const systemPrompt = `You are a professional chef. Create a detailed 15-MINUTE cooking action plan. \
+STRICT RULES: use only the provided pantry ingredients plus basic staples (salt, pepper, oil, water); \
+total cooking time must be approximately 15 minutes; steps must be practical and time-boxed. \
+Return a JSON object with this EXACT structure: \
+{"name":"...","description":"...","mealCategory":"BREAKFAST|LUNCH|DINNER|SNACK", \
+"dietaryType":"VEG|NON_VEG|VEGAN","cookingTime":15,"servings":2,"difficulty":"Easy|Medium|Hard", \
+"ingredients":[{"name":"...","quantity":"...","available":true}], \
+"steps":[{"stepNumber":1,"title":"...","instruction":"...","timeMinutes":3}]} \
+Each step must have timeMinutes; all step times should roughly sum to 15. \
+Mark available:true if in pantry, false for assumed staples. Return ONLY valid JSON. No extra text.`;
 
-Available pantry ingredients:
-${ingredientList}
+  const userContent = `Available pantry ingredients:\n${ingredientList}\n\n${mealClause}`;
 
-${mealClause}
-
-STRICT RULES:
-1. Use ONLY the ingredients listed above (plus basic staples like salt, pepper, oil, water)
-2. Total cooking time MUST be approximately 15 minutes
-3. Steps must be practical and time-boxed
-
-Return a JSON object with this EXACT structure:
-{
-  "name": "Dish Name",
-  "description": "Brief appetizing description",
-  "mealCategory": "BREAKFAST|LUNCH|DINNER|SNACK",
-  "dietaryType": "VEG|NON_VEG|VEGAN",
-  "cookingTime": 15,
-  "servings": 2,
-  "difficulty": "Easy|Medium|Hard",
-  "ingredients": [
-    {"name": "Ingredient", "quantity": "amount with unit", "available": true}
-  ],
-  "steps": [
-    {"stepNumber": 1, "title": "Step Title", "instruction": "Detailed instruction...", "timeMinutes": 3},
-    {"stepNumber": 2, "title": "Step Title", "instruction": "Detailed instruction...", "timeMinutes": 4}
-  ]
-}
-
-IMPORTANT:
-- Each step must have a timeMinutes field
-- All step times should roughly sum to 15 minutes
-- Mark ingredient "available" as true if in pantry, false if it's a basic staple assumed available
-- Return ONLY valid JSON. No extra text.
-`;
-
-  return await aiService.askAIForJson(prompt);
+  return await aiService.askAIForJson(systemPrompt, userContent);
 }
 
 // ═══════════════════════════════════════════
@@ -217,45 +183,23 @@ async function generateWeeklySummary() {
     )
     .join('\n');
 
-  // 4. AI prompt for weekly plan
-  const prompt = `
-You are a professional meal planner. Based on the current pantry inventory below,
-create a realistic weekly meal plan for 7 days (Monday through Sunday).
+  // 4. AI prompt for weekly plan — instructions in system, data in user
+  const systemPrompt = `You are a professional meal planner. Create a realistic weekly meal plan for 7 days \
+(Monday through Sunday) based on the pantry inventory provided. RULES: use expiring ingredients first in \
+early-week meals; meals should be practical, quick (15-30 min); the shopping list contains items needed \
+but NOT in pantry; usePriority lists items that MUST be used within 3-5 days. \
+Return a JSON object with this EXACT structure: \
+{"totalMeals":<int>,"totalIngredients":${allItems.length},"expiringCount":${expiringItems.length}, \
+"shoppingListCount":<int>,"dailyPlan":{"Monday":{"breakfast":"...","lunch":"...","dinner":"..."}, \
+"Tuesday":{"breakfast":"...","lunch":"...","dinner":"..."},"Wednesday":{"breakfast":"...","lunch":"...","dinner":"..."}, \
+"Thursday":{"breakfast":"...","lunch":"...","dinner":"..."},"Friday":{"breakfast":"...","lunch":"...","dinner":"..."}, \
+"Saturday":{"breakfast":"...","lunch":"...","dinner":"..."},"Sunday":{"breakfast":"...","lunch":"...","dinner":"..."}}, \
+"shoppingList":["item1"],"usePriority":["item1 (reason)"]} \
+Return ONLY valid JSON. No extra text.`;
 
-Current pantry inventory:
-${ingredientList}
+  const userContent = `Current pantry inventory:\n${ingredientList}\n\nItems expiring soonest (USE THESE FIRST):\n${usePriorityNames.length > 0 ? usePriorityNames.join('\n') : 'None'}`;
 
-Items expiring soonest (USE THESE FIRST):
-${usePriorityNames.length > 0 ? usePriorityNames.join('\n') : 'None'}
-
-Create a JSON object with this EXACT structure:
-{
-  "totalMeals": <total number of meals planned across the week>,
-  "totalIngredients": ${allItems.length},
-  "expiringCount": ${expiringItems.length},
-  "shoppingListCount": <number of items to buy>,
-  "dailyPlan": {
-    "Monday": {"breakfast": "Meal name", "lunch": "Meal name", "dinner": "Meal name"},
-    "Tuesday": {"breakfast": "Meal name", "lunch": "Meal name", "dinner": "Meal name"},
-    "Wednesday": {"breakfast": "Meal name", "lunch": "Meal name", "dinner": "Meal name"},
-    "Thursday": {"breakfast": "Meal name", "lunch": "Meal name", "dinner": "Meal name"},
-    "Friday": {"breakfast": "Meal name", "lunch": "Meal name", "dinner": "Meal name"},
-    "Saturday": {"breakfast": "Meal name", "lunch": "Meal name", "dinner": "Meal name"},
-    "Sunday": {"breakfast": "Meal name", "lunch": "Meal name", "dinner": "Meal name"}
-  },
-  "shoppingList": ["item1", "item2", "..."],
-  "usePriority": ["item1 (reason)", "item2 (reason)"]
-}
-
-RULES:
-1. Use expiring ingredients FIRST in early-week meals
-2. Meals should be practical, quick (15-30 min), and use pantry ingredients
-3. The shopping list should contain items needed to complete the week but NOT currently in pantry
-4. usePriority should list items that MUST be used within 3-5 days
-5. Return ONLY valid JSON. No extra text.
-`;
-
-  return await aiService.askAIForJson(prompt);
+  return await aiService.askAIForJson(systemPrompt, userContent);
 }
 
 module.exports = {

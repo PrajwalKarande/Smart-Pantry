@@ -59,6 +59,9 @@ async function uploadTextList(req, res, next) {
     if (!text || !text.trim()) {
       return res.status(400).json({ message: 'Text content is required' });
     }
+    if (text.length > 3000) {
+      return res.status(400).json({ message: 'Text too long (max 3000 characters)' });
+    }
     const items = await pantryService.parseTextList(text);
     res.status(201).json(items.map(transformItem));
   } catch (error) {

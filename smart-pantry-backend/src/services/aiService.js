@@ -8,17 +8,17 @@ const AI_TIMEOUT = parseInt(process.env.AI_TIMEOUT) || 60000;
 
 /**
  * Send a prompt to GPT-4 and return the raw text response.
+ * systemPrompt carries static instructions; userContent carries data (potentially user-supplied).
  */
-async function askAI(prompt) {
-  console.log(`🧠 Sending prompt to AI (${prompt.length} chars)...`);
+async function askAI(systemPrompt, userContent) {
+  const totalLen = systemPrompt.length + userContent.length;
+  console.log(`🧠 Sending prompt to AI (${totalLen} chars)...`);
 
   const requestBody = {
     temperature: AI_TEMPERATURE,
     messages: [
-      {
-        role: 'user',
-        content: prompt,
-      },
+      { role: 'system', content: systemPrompt },
+      { role: 'user',   content: userContent },
     ],
   };
 
@@ -56,8 +56,8 @@ async function askAI(prompt) {
 /**
  * Send prompt and parse the response as JSON.
  */
-async function askAIForJson(prompt) {
-  const rawResponse = await askAI(prompt);
+async function askAIForJson(systemPrompt, userContent) {
+  const rawResponse = await askAI(systemPrompt, userContent);
   return parseJsonResponse(rawResponse);
 }
 
